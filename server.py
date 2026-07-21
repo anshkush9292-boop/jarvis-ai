@@ -6,6 +6,7 @@ import traceback
 import time
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query, Body, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -63,6 +64,7 @@ def log_route_exception(route_name: str, e: Exception):
     print(f"  Traceback:\n{tb_str}")
 
 app = FastAPI(title="Jarvis Assistant API", version="2.0")
+app.mount("/static", StaticFiles(directory="static"), name="static")
 
 # Setup CORS for development testing if needed
 app.add_middleware(
