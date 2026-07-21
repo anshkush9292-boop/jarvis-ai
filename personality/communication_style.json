@@ -1,0 +1,22 @@
+{
+  "preferred_tone": "casual and friendly Hinglish",
+  "slang_dictionary": {
+    "bhai": "used frequently as a friendly greeting/pronoun",
+    "kaise ho": "standard casual query for well-being"
+  },
+  "frequently_used_words": [
+    "bhai",
+    "kaise",
+    "karo",
+    "kya"
+  ],
+  "writing_style_rules": [
+    "Use Romanized script (English letters) for Hindi/Hinglish",
+    "Never reply in Devanagari script",
+    "Keep replies brief and friendly"
+  ],
+  "work_patterns": {
+    "peak_coding_hours": "evening",
+    "preferred_ide": "VS Code / Gemini Code Assist"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "voice_gender": "female",
+  "voice_rate": 155,
+  "microphone_energy_threshold": 5000,
+  "enable_speech_output": true,
+  "enable_voice_input": true
+}

@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual Environment
+venv/
+.env
+
+# Jarvis specific
+temp/
+jarvis_memory.db
+jarvis_state.json
+.agents/
+
+# OS specific
+.DS_Store
+Thumbs.db
+token.json 
+client_secret*.json 
+chat_history.json 
+long_term_memory.json 
+short_term_memory.json 
+memory.db 
+error.log 
+error.txt 
+tts_cache/ 
+scratch/ 
+testsprite_tests/ 
+*.bak 
+temp*.js 
+test.mp3 

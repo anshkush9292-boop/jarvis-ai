@@ -1,0 +1,17 @@
+{
+  "name": "Jarvis Assistant",
+  "short_name": "Jarvis",
+  "description": "Master Anshuman's personal AI — voice, chat, PC control",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#04070d",
+  "theme_color": "#4fd8e8",
+  "icons": [
+    {
+      "src": "/icon",
+      "sizes": "192x192",
+      "type": "image/x-icon"
+    }
+  ]
+}
