@@ -11,8 +11,12 @@ google-api-python-client
 google-auth-httplib2
 google-auth-oauthlib
 edge-tts>=7.2.8
-
-
 pycaw
 comtypes
 screen-brightness-control
+pyautogui
+beautifulsoup4
+requests
+httpx
+google-genai
+websockets

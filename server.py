@@ -1,3 +1,16 @@
+import subprocess
+import sys
+
+# UPGRADE 1: Suppress CMD window flashing on Windows (from Mark-L)
+if sys.platform == "win32":
+    _original_popen = subprocess.Popen
+    def _silent_popen(*args, **kwargs):
+        if sys.platform == "win32":
+            kwargs.setdefault("creationflags", 0)
+            kwargs["creationflags"] |= subprocess.CREATE_NO_WINDOW
+        return _original_popen(*args, **kwargs)
+    subprocess.Popen = _silent_popen
+
 import os
 import sys
 import shutil
@@ -81,9 +94,21 @@ tts = None
 stt = None
 is_backend_ready = False
 
+active_websockets = set()
+wake_word_queue = None
+startup_greeting_played = False
+
+async def notify_wake_word(data):
+    if wake_word_queue:
+        await wake_word_queue.put(data)
+
 @app.on_event("startup")
 async def startup_event():
     import threading
+    import asyncio
+    main_loop = asyncio.get_running_loop()
+    global wake_word_queue
+    wake_word_queue = asyncio.Queue()
     def init_engines():
         global core, tts, stt, is_backend_ready
         try:
@@ -106,6 +131,9 @@ async def startup_event():
             stt = STTEngine()
             is_backend_ready = True
             print("[SYSTEM] All background engines initialized successfully.")
+            # Start wake word listener
+            stt_thread = threading.Thread(target=stt.continuous_listen, args=(notify_wake_word, main_loop), daemon=True)
+            stt_thread.start()
         except Exception as e:
             handle_error(e, "FastAPI server background initialization failed")
             print(f"[FATAL ERROR] Engines initialization failed: {e}")
@@ -113,6 +141,71 @@ async def startup_event():
     thread = threading.Thread(target=init_engines)
     thread.daemon = True
     thread.start()
+
+
+class MicStateRequest(BaseModel):
+    active: bool
+
+@app.post("/api/mic_state")
+async def update_mic_state(req: MicStateRequest):
+    if stt:
+        stt.is_paused = req.active
+    return {"success": True, "paused": req.active}
+
+# FIX 1: GET endpoint to serve startup greeting audio file
+@app.get("/startup-greeting")
+async def get_startup_greeting():
+    greeting_path = os.path.join(TEMP_DIR, "startup_greeting.mp3")
+    wav_path = greeting_path.replace('.mp3', '.wav')
+    if os.path.exists(greeting_path) and os.path.getsize(greeting_path) > 0:
+        return FileResponse(greeting_path, media_type="audio/mpeg", filename="greeting.mp3")
+    elif os.path.exists(wav_path) and os.path.getsize(wav_path) > 0:
+        return FileResponse(wav_path, media_type="audio/wav", filename="greeting.wav")
+    raise HTTPException(status_code=404, detail="No greeting audio available")
+
+# ─── Gemini Live Audio Endpoints ───────────────────────────────────────
+live_audio_engine = None
+
+@app.post("/live-audio/start")
+async def start_live_audio():
+    global live_audio_engine
+    try:
+        from core.live_audio import GeminiLiveAudio
+        import asyncio as _asyncio
+        
+        # Stop any existing session first
+        if live_audio_engine and live_audio_engine.is_running:
+            await live_audio_engine.stop()
+        
+        async def on_live_text(text):
+            for ws in list(active_websockets):
+                try:
+                    await ws.send_text(json.dumps({"type": "live_response", "text": text}))
+                except Exception:
+                    pass
+        
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            return {"success": False, "error": "GEMINI_API_KEY not set in .env"}
+        
+        live_audio_engine = GeminiLiveAudio(api_key, on_live_text)
+        # FIX 1: Use create_task so endpoint returns immediately
+        # start_session() is a long-running coroutine (infinite audio loop)
+        _asyncio.create_task(live_audio_engine.start_session())
+        return {"success": True, "message": "Gemini Live Audio session started"}
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return {"success": False, "error": f"{type(e).__name__}: {str(e)}"}
+
+@app.post("/live-audio/stop")
+async def stop_live_audio():
+    global live_audio_engine
+    if live_audio_engine:
+        await live_audio_engine.stop()
+        live_audio_engine = None
+        return {"success": True, "message": "Live Audio session stopped"}
+    return {"success": False, "error": "No active Live Audio session"}
 
 @app.get("/health")
 async def health_check():
@@ -453,7 +546,7 @@ async def listen_endpoint(file: UploadFile = File(...)):
     try:
         print("[LISTEN] Routing command")
         from router.intent_router import route_intent
-        route_type, route_result = route_intent(transcription)
+        route_type, route_result = await route_intent(transcription)
     except Exception as e:
         tb = traceback.format_exc()
         last_debug_error = tb
@@ -1353,10 +1446,99 @@ async def pc_brightness(req: PCBrightnessRequest):
         return {"success": False, "error": f"Could not set brightness: {str(e)}"}
 
 
+async def send_startup_greeting(websocket: WebSocket):
+    import asyncio
+    from datetime import datetime
+    
+    # Wait for backend engines (TTS) to be ready — they init in a separate thread
+    for _ in range(60):  # wait up to 30 seconds
+        if is_backend_ready and tts is not None:
+            break
+        await asyncio.sleep(0.5)
+    
+    if not is_backend_ready or tts is None:
+        print("[STARTUP] Greeting skipped — TTS engine not ready after 30s")
+        return
+    
+    # Small delay for frontend to fully settle
+    await asyncio.sleep(1)
+    
+    hour = datetime.now().hour
+    if hour < 12:
+        greeting = "Good morning Master. All systems are online. I am ready to assist you."
+    elif hour < 17:
+        greeting = "Good afternoon Master. All systems are online. I am ready to assist you."
+    else:
+        greeting = "Good evening Master. All systems are online. I am ready to assist you."
+    
+    try:
+        greeting_path = os.path.join(TEMP_DIR, "startup_greeting.mp3")
+        print(f"[STARTUP] Generating greeting audio: {greeting}")
+        success = await tts.async_speak_to_file(greeting, greeting_path)
+        if success:
+            await websocket.send_json({
+                "type": "startup_greeting",
+                "audio_url": "/startup-greeting",
+                "text": greeting
+            })
+            print(f"[STARTUP] Greeting sent to client: {greeting}")
+        else:
+            # Fallback: send text-only so frontend can use speakReply()
+            print("[STARTUP] TTS file failed, sending text-only greeting")
+            await websocket.send_json({
+                "type": "startup_greeting",
+                "text": greeting
+            })
+    except Exception as e:
+        print(f"[STARTUP] Greeting failed: {e}")
+
 @app.websocket("/ws/chat")
 async def websocket_chat_endpoint(websocket: WebSocket):
     await websocket.accept()
+    active_websockets.add(websocket)
     print("[WS] Client connected to /ws/chat")
+    
+    global startup_greeting_played
+    if not startup_greeting_played:
+        startup_greeting_played = True
+        import asyncio
+        asyncio.create_task(send_startup_greeting(websocket))
+    
+    import asyncio
+    async def monitor_wake_word(ws):
+        print("[WAKE MONITOR] Started monitoring queue")
+        while True:
+            try:
+                data = await asyncio.wait_for(wake_word_queue.get(), timeout=0.5)
+                # FIX 4: Ensure data has 'type' and 'command' fields for frontend
+                if isinstance(data, dict):
+                    if 'command' in data:
+                        data['type'] = 'wake_word'
+                        print(f"[WAKE MONITOR] Got command: {data['command']}")
+                    elif 'text' in data:
+                        data['type'] = 'wake_word'
+                        data['command'] = data['text']
+                        print(f"[WAKE MONITOR] Got text as command: {data['text']}")
+                    else:
+                        print(f"[WAKE MONITOR] Got unknown data: {data}")
+                        continue
+                else:
+                    # If it's a string, wrap it
+                    data = {'type': 'wake_word', 'command': str(data)}
+                    print(f"[WAKE MONITOR] Wrapped string command: {data['command']}")
+                print(f"[WAKE MONITOR] Sending to WebSocket: {data}")
+                await ws.send_json(data)
+                print(f"[WAKE MONITOR] Sent to WebSocket successfully")
+            except asyncio.TimeoutError:
+                continue
+            except Exception as e:
+                print(f"[WAKE MONITOR] Error: {e}")
+                break
+                
+    print("[WS] Starting wake word monitor task")
+    monitor_task = asyncio.create_task(monitor_wake_word(websocket))
+    print("[WS] Wake word monitor task created")
+
     try:
         while True:
             data = await websocket.receive_text()
@@ -1385,3 +1567,6 @@ async def websocket_chat_endpoint(websocket: WebSocket):
         print("[WS] Client disconnected")
     except Exception as e:
         print(f"[WS ERROR] {e}")
+    finally:
+        monitor_task.cancel()
+        active_websockets.discard(websocket)

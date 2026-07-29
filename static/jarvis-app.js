@@ -28,6 +28,38 @@ function showToast(msg){
   showToast._timer=setTimeout(()=>t.classList.remove('show'),2600);
 }
 
+// ── SYSTEM LOG (addLog — used by Live Mode, Wake Word, WebSocket, etc.) ──
+function addLog(msg, type) {
+  const typeColor = {
+    success: '#00ff88', error: '#ff4444', warning: '#ffee00', warn: '#ffee00', info: '#00d4ff'
+  };
+  const color = typeColor[type] || '#00d4ff';
+  console.log('[LOG][' + (type || 'info') + '] ' + msg);
+  // Append to debug panel if visible
+  const debugView = document.getElementById('debug-view');
+  if (debugView) {
+    let logBox = document.getElementById('debug-syslog');
+    if (!logBox) {
+      const panel = document.createElement('div');
+      panel.className = 'panel';
+      panel.style.padding = '14px';
+      panel.innerHTML = '<div class="panel-title">📋 SYSTEM LOG</div>';
+      logBox = document.createElement('div');
+      logBox.id = 'debug-syslog';
+      logBox.style.cssText = 'max-height:250px;overflow-y:auto;font-size:10px;line-height:1.7;';
+      panel.appendChild(logBox);
+      debugView.insertBefore(panel, debugView.lastElementChild);
+    }
+    const entry = document.createElement('div');
+    entry.style.color = color;
+    entry.style.borderBottom = '1px solid rgba(0,212,255,0.05)';
+    entry.style.padding = '2px 0';
+    entry.textContent = '[' + new Date().toLocaleTimeString() + '] ' + msg;
+    logBox.appendChild(entry);
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+}
+
 // ── QUICK ACCESS: NOTEPAD ──
 // NOTE: No /api/open-app route exists in backend — left on fallback toast
 async function openNotepad(){
@@ -247,16 +279,23 @@ let mediaRecorder=null;
 let audioChunks=[];
 
 async function toggleActive(){
+  const micEl = document.getElementById('mic-btn');
   if(orbActive){
     orbActive=false;
     document.getElementById('ready-text').textContent='PROCESSING...';
     document.getElementById('ready-text').style.color='#ffee00';
+    // FIX 4: Switch to processing state
+    micEl.className = 'mic-btn mic-processing';
     if(mediaRecorder && mediaRecorder.state==='recording') mediaRecorder.stop();
     return;
   }
   orbActive=true;
   document.getElementById('ready-text').textContent='LISTENING...';
   document.getElementById('ready-text').style.color='#00ff88';
+  // FIX 4: Switch to listening state
+  micEl.className = 'mic-btn mic-listening';
+  // Notify backend that manual mic is active (pause wake word)
+  try { fetch('/api/mic_state', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({active:true})}); } catch(e){}
   audioChunks=[];
   try{
     const stream=await navigator.mediaDevices.getUserMedia({audio:{sampleRate:16000,channelCount:1}});
@@ -278,14 +317,20 @@ async function toggleActive(){
       }
       document.getElementById('ready-text').textContent='READY';
       document.getElementById('ready-text').style.color='#00d4ff';
+      // FIX 4: Back to standby state
+      micEl.className = 'mic-btn mic-standby';
       orbActive=false;
+      // Resume wake word
+      try { fetch('/api/mic_state', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({active:false})}); } catch(e){}
     };
     mediaRecorder.start();
   }catch(e){
     showToast('Mic access denied or not available.');
     document.getElementById('ready-text').textContent='READY';
     document.getElementById('ready-text').style.color='#00d4ff';
+    micEl.className = 'mic-btn mic-standby';
     orbActive=false;
+    try { fetch('/api/mic_state', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({active:false})}); } catch(e2){}
   }
 }
 
@@ -425,7 +470,19 @@ function connectWebSocket() {
   chatSocket.onmessage = (event) => {
     try {
       const data = JSON.parse(event.data);
-      if (data.type === 'token') {
+      if (data.type === 'live_response') {
+        const text = data.text;
+        if (text) {
+            if (!currentStreamingBubble) {
+                currentStreamingBubble = addMsg('jarvis', text);
+                currentStreamingText = text;
+            } else {
+                currentStreamingText += " " + text;
+                currentStreamingBubble.innerHTML = parseMarkdown(currentStreamingText);
+            }
+            scrollBottom();
+        }
+      } else if (data.type === 'token') {
         if (!currentStreamingBubble) {
           const div = document.createElement('div');
           div.className = 'msg jarvis';
@@ -488,6 +545,54 @@ function connectWebSocket() {
         sendBtn.disabled = false;
         chatInput.focus();
         currentStreamingBubble = null;
+        // Back to standby after error
+        document.getElementById('mic-btn').className = 'mic-btn mic-standby';
+      } else if (data.type === 'startup_greeting') {
+        // FIX 1: Play startup greeting directly from audio URL
+        console.log('[STARTUP] Greeting received:', data.audio_url || data.text);
+        if (data.audio_url) {
+          setTimeout(() => {
+              const audio = new Audio(data.audio_url);
+              audio.volume = 1.0;
+              audio.play().then(() => {
+                console.log('[STARTUP] Greeting playing successfully');
+              }).catch(err => {
+                console.error('[STARTUP] Greeting autoplay blocked:', err);
+                // Fallback: try speakReply on first user interaction
+                document.addEventListener('click', function _playGreeting() {
+                  speakReply(data.text || 'Good day Master. All systems online.');
+                  document.removeEventListener('click', _playGreeting);
+                }, { once: true });
+              });
+          }, 500);
+        } else if (data.text) {
+          speakReply(data.text);
+        }
+        addLog('[System] ' + (data.text || 'Startup greeting played'), 'success');
+      } else if (data.type === 'wake_word' && data.command) {
+        // FIX 4: Wake word detected — send command through chat
+        console.log('[WAKE WORD] Command received from backend:', data.command);
+        addLog('[Wake] Heard: ' + data.command, 'info');
+        // Inject into chat input and send via WebSocket
+        chatInput.value = data.command;
+        sendMessage();
+      } else if (data.type === 'wake_word_state') {
+        // Visual feedback for wake word states
+        const micBtn = document.getElementById('mic-btn');
+        const readyText = document.querySelector('.ready');
+        if (data.state === 'listening') {
+            if (readyText) readyText.innerText = 'LISTENING';
+            if (micBtn) {
+                micBtn.classList.remove('mic-standby');
+                micBtn.classList.add('mic-listening');
+            }
+        } else if (data.state === 'standby') {
+            if (readyText) readyText.innerText = 'READY';
+            if (micBtn) {
+                micBtn.classList.remove('mic-listening');
+                micBtn.classList.add('mic-standby');
+            }
+        }
       }
     } catch (e) {
       console.error('WS parse error:', e);
@@ -518,6 +623,7 @@ async function sendMessage(){
   scrollBottom();
   
   if (chatSocket && chatSocket.readyState === WebSocket.OPEN) {
+    console.log('[SEND MESSAGE] Sending via WebSocket:', text);
     chatSocket.send(JSON.stringify({message: text}));
   } else {
     // HTTP Fallback
@@ -989,3 +1095,84 @@ async function askJarvisAbout(topic){
 
   setTimeout(()=>nextLine(),500);
 })();
+
+// ── LIVE MODE ──
+let isLiveMode = false;
+window.addEventListener('load', () => {
+    // FIX 4: Set mic-standby class on page load
+    const micBtn = document.getElementById('mic-btn');
+    if (micBtn) {
+        micBtn.classList.add('mic-standby');
+
+        // FIX 1: Create Live Mode button with proper error handling
+        const liveBtn = document.createElement('button');
+        liveBtn.id = 'live-mode-btn';
+        liveBtn.innerText = 'LIVE MODE: OFF';
+        liveBtn.style.marginLeft = '10px';
+        liveBtn.style.background = 'transparent';
+        liveBtn.style.color = '#00d4ff';
+        liveBtn.style.border = '1px solid #00d4ff';
+        liveBtn.style.cursor = 'pointer';
+        liveBtn.style.fontWeight = 'bold';
+        
+        liveBtn.onclick = async () => {
+            console.log('[LIVE MODE] Button clicked, isLiveMode =', isLiveMode);
+            try {
+                if (!isLiveMode) {
+                    liveBtn.innerText = 'CONNECTING...';
+                    liveBtn.style.color = '#ffee00';
+                    liveBtn.style.borderColor = '#ffee00';
+                    const response = await fetch('/live-audio/start', { method: 'POST' });
+                    const data = await response.json();
+                    console.log('[LIVE MODE] Server response:', data);
+                    if (data.success) {
+                        isLiveMode = true;
+                        liveBtn.innerText = 'LIVE MODE: ON';
+                        liveBtn.style.background = 'rgba(0, 255, 65, 0.15)';
+                        liveBtn.style.color = '#00ff41';
+                        liveBtn.style.borderColor = '#00ff41';
+                        showToast('Gemini Live Audio activated!');
+                        addLog('[Live] Gemini Live Audio session started', 'success');
+                    } else {
+                        liveBtn.innerText = 'LIVE MODE: OFF';
+                        liveBtn.style.color = '#ff4444';
+                        liveBtn.style.borderColor = '#ff4444';
+                        liveBtn.style.background = 'transparent';
+                        showToast('Live Mode failed: ' + (data.error || 'Unknown error'));
+                        addLog('[Live] Failed: ' + (data.error || 'Unknown error'), 'error');
+                        // Reset color after 3 seconds
+                        setTimeout(() => {
+                            liveBtn.style.color = '#00d4ff';
+                            liveBtn.style.borderColor = '#00d4ff';
+                        }, 3000);
+                    }
+                } else {
+                    const response = await fetch('/live-audio/stop', { method: 'POST' });
+                    const data = await response.json();
+                    console.log('[LIVE MODE] Stop response:', data);
+                    isLiveMode = false;
+                    liveBtn.innerText = 'LIVE MODE: OFF';
+                    liveBtn.style.background = 'transparent';
+                    liveBtn.style.color = '#00d4ff';
+                    liveBtn.style.borderColor = '#00d4ff';
+                    showToast('Gemini Live Audio stopped');
+                    addLog('[Live] Session stopped', 'info');
+                }
+            } catch (err) {
+                console.error('[LIVE MODE] Error:', err);
+                liveBtn.innerText = 'LIVE MODE: OFF';
+                liveBtn.style.color = '#ff4444';
+                liveBtn.style.borderColor = '#ff4444';
+                liveBtn.style.background = 'transparent';
+                showToast('Live Mode error: ' + err.message);
+                addLog('[Live] Error: ' + err.message, 'error');
+                setTimeout(() => {
+                    liveBtn.style.color = '#00d4ff';
+                    liveBtn.style.borderColor = '#00d4ff';
+                }, 3000);
+            }
+        };
+        
+        micBtn.parentNode.insertBefore(liveBtn, micBtn.nextSibling);
+    }
+});

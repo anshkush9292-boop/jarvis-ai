@@ -566,7 +566,15 @@ async def smart_context_check():
 
         genai.configure(api_key=api_key)
         model = genai.GenerativeModel("gemini-2.0-flash-lite")
-        response = await model.generate_content_async(analysis_prompt)
+        try:
+            response = await model.generate_content_async(analysis_prompt)
+        except Exception as e:
+            if "429" in str(e) or "quota" in str(e).lower() or "ResourceExhausted" in str(type(e).__name__):
+                print("[PROACTIVE] Rate limit hit, pausing for 10 minutes")
+                import asyncio
+                await asyncio.sleep(600)
+                return
+            raise
 
         if not response or not response.text:
             return

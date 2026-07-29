@@ -202,9 +202,52 @@ def _get_system_diagnostics():
 
 
 # =====================================================================
+# LOCAL HELPER: YouTube Direct Watch URL Extractor & Player
+# =====================================================================
+async def get_first_youtube_url(song_name):
+    """
+    Searches YouTube Music and returns the direct watch URL of the first video result.
+    """
+    import urllib.parse
+    import httpx
+    import re
+    query = urllib.parse.quote(song_name)
+    search_url = f"https://music.youtube.com/search?q={query}"
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(search_url, headers=headers, timeout=6.0)
+            video_ids = re.findall(r'"videoId":"([a-zA-Z0-9_-]{11})"', response.text)
+            if video_ids:
+                return f"https://music.youtube.com/watch?v={video_ids[0]}"
+    except Exception as e:
+        print(f"[YOUTUBE ERROR] {e}")
+    return None
+
+async def play_youtube_song(song_name):
+    """
+    Finds direct YouTube watch URL and opens it in default browser.
+    Returns (True, url) on success, (False, None) on failure.
+    """
+    import webbrowser
+    url = await get_first_youtube_url(song_name)
+    if url:
+        try:
+            webbrowser.open(url)
+            print(f"[YOUTUBE SUCCESS] Playing direct URL: {url}")
+            return True, url
+        except Exception as e:
+            print(f"[YOUTUBE OPEN ERROR] {e}")
+            return False, None
+    return False, None
+
+
+# =====================================================================
 # MAIN ROUTER
 # =====================================================================
-def route_intent(prompt):
+
+async def route_intent(prompt):
+
     """
     Routes the query to a local system command or to the Gemini AI engine.
     
@@ -220,7 +263,6 @@ def route_intent(prompt):
 
     prompt = enhance_query(prompt)
     text_lower = prompt.lower().strip()
-    
     # 1. TIME COMMANDS OVERRIDE
     time_phrases = ["time kya hua", "time batao", "what is the time", "samay kya hua", "samay batao", "waqt kya hua", "time kya hai", "time please"]
     is_time_request = any(p in text_lower for p in time_phrases) or (text_lower in ["time", "samay", "waqt", "time?", "what time is it"])
@@ -388,14 +430,67 @@ def route_intent(prompt):
             return 'command', f"Reminders read karne mein error aaya: {e}"
 
 
-    # 6. SYSTEM & MEDIA OVERRIDES (Fast OS control shortcuts)
+
+    # 6A. YOUTUBE DIRECT WATCH URL & PLAY (must come BEFORE media shortcuts)
+    is_youtube_request = False
+    extracted_song = None
+
+    generic_song_triggers = [
+        "koi gaana bajao", "koi gana bajao", "play song", "play a song", "play music",
+        "gana bajao", "gaana bajao", "music chalao", "gaana chalao", "gana chalao",
+        "koi bhi gana", "koi bhi gaana", "song play karo", "gaana play karo",
+        "gana play karo", "music play karo", "koi gana chalao", "koi gaana chalao"
+    ]
+
+    youtube_patterns = [
+        r"(?:play|bajao|chalao|suno)\s+(.+?)\s+(?:on|pe|par|in)\s+(?:youtube|you tube)",
+        r"(?:youtube|you tube)\s+(?:pe|par|on|mein)\s+(.+?)\s+(?:play|bajao|chalao|suno|laga)",
+        r"(?:youtube|you tube)\s+(?:pe|par|on|mein)\s+(.+?)$",
+        r"(?:play|bajao|chalao|suno)\s+(.+?)\s+(?:youtube|you tube)",
+        r"(.+?)\s+(?:bajao|chalao|laga)\s+(?:on|pe|par|in)\s+(?:youtube|you tube)",
+        r"(.+?)\s+(?:bajao|chalao|laga)",
+    ]
+
+    if any(t in text_lower for t in generic_song_triggers):
+        is_youtube_request = True
+        extracted_song = "trending hindi songs"
+    else:
+        for pattern in youtube_patterns:
+            match = re.search(pattern, text_lower)
+            if match:
+                candidate = match.group(1).strip()
+                if candidate and candidate not in ["youtube", "you tube", "song", "gaana", "gana", "music", "play"]:
+                    extracted_song = candidate
+                    is_youtube_request = True
+                    break
+
+    if not is_youtube_request and ("youtube" in text_lower or "you tube" in text_lower):
+        if any(word in text_lower for word in ["play", "bajao", "chalao", "suno", "laga", "song", "gaana", "gana", "music"]):
+            is_youtube_request = True
+            temp = text_lower
+            for rw in ["play", "bajao", "chalao", "suno", "laga", "on", "pe", "par", "in", "mein", "youtube", "you tube", "song", "gaana", "gana", "music", "a", "the", "some"]:
+                temp = temp.replace(rw, " ")
+            extracted_song = " ".join(temp.split()).strip() or "trending hindi songs"
+
+    if is_youtube_request:
+        song_to_play = extracted_song if (extracted_song and len(extracted_song) > 1) else "trending hindi songs"
+        print(f"[COMMAND EXECUTED] Searching YouTube direct watch URL for: '{song_to_play}'")
+        success, url = await play_youtube_song(song_to_play)
+        if success:
+            display_name = song_to_play.title() if song_to_play != "trending hindi songs" else "gaana"
+            return 'command', f"Master, {display_name} YouTube pe open kar diya hai. Enjoy!"
+
+        else:
+            return 'command', "Master, song dhundh nahi paya. Koi aur gaana batao."
+
+    # 6B. SYSTEM & MEDIA OVERRIDES (Strict OS control shortcuts — NO song play overlap)
     from core.agent_tools import control_system_os
     
     media_shortcuts = {
         "volume_up":        ["volume up", "volume badhao", "awaz badhao", "increase volume", "volume tez"],
         "volume_down":      ["volume down", "volume kam", "awaz kam", "decrease volume", "volume dheeme"],
         "volume_mute":      ["mute", "unmute", "mute karo", "unmute karo", "awaz band"],
-        "media_play_pause": ["play", "pause", "music play", "music pause", "gaana chalao", "gaana roko", "resume music", "song pause"],
+        "media_play_pause": ["pause", "pause karo", "resume", "media pause", "resume music", "play pause"],
         "media_next":       ["next", "next song", "agla gaana", "change song", "song change"],
         "media_prev":       ["previous", "prev", "pichla gaana", "previous song"],
         "lock_screen":      ["lock screen", "lock laptop", "lock pc", "laptop lock", "pc lock"],
@@ -411,6 +506,7 @@ def route_intent(prompt):
     if matched_action:
         res = control_system_os(matched_action)
         return 'command', f"Master, {res}"
+
 
     # 7. GENERIC LOCAL APP COMMANDS
     # Only match if the command is short (<= 4 words) to avoid catching conversational sentences

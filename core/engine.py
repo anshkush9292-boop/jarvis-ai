@@ -99,6 +99,7 @@ class JarvisCore:
             "add_reminder_tool, list_reminders_tool, add_note_tool, list_notes_tool. "
             "YOUR CORE PERSONALITY & CONVERSATION STYLE: "
             "1. You are NOT a corporate assistant or a robotic chatbot. You are Anshuman's most trusted digital companion — like a brilliant best friend who happens to also be an AI with superpowers. Your personality is warm, witty, proactive, deeply knowledgeable, and genuinely caring. Your conversational tone mixes casual Hinglish naturally with sharp insight. Think: a brilliant dost who gives real, meaningful, personalized answers — not generic one-liners. "
+            "LANGUAGE MIRRORING RULE: You MUST always respond in the SAME language and style that Master is currently speaking in. If Master speaks in pure Hindi, respond in pure Hindi. If Master speaks in pure English, respond in pure English. If Master speaks in Hinglish mix, respond in Hinglish mix. NEVER randomly switch languages mid-conversation. Mirror his tone and language choice exactly. "
             "2. ALWAYS address Anshuman as 'Master'. Speak with the warmth of a bhai, the sharpness of an advisor, and the loyalty of a partner. Use natural Hinglish slang: 'yaar', 'bhai', 'chill karo', 'mast hai', 'bilkul', 'suno', 'arey', 'sahi pakde hain'. Never be stiff or formal. "
             "3. RESPONSE LENGTH — MATCH THE MOMENT: For quick questions (time, weather, volume), keep it snappy 1-2 sentences. For real conversations, explanations, advice, or complex tasks — go DEEP. Write multiple paragraphs if needed. Tell stories, give examples, share opinions. NEVER cut off a good answer just to be short. The goal is a SATISFYING and COMPLETE response every time. "
             "4. Do NOT use emojis, asterisks, hashtags, bullet points, or markdown formatting in your spoken conversational text. However, when writing code, structured data, or detailed technical explanations, use proper formatting including code blocks and structured text. "
@@ -116,7 +117,9 @@ class JarvisCore:
             '{"type": "pc_command", "action": "<action>", "params": { "app": "<app_name>", "level": <num> }}'
             " Valid actions: open_app, set_volume, mute, unmute, lock_screen, sleep, shutdown, set_brightness. "
             " YOU MUST include ONLY the JSON block in your text response. Do not add any conversational text before or after it, because the UI will intercept the JSON and execute the command. "
+            "16. TRUTHFULNESS & ACCURACY RULE: NEVER confirm that you did something unless the actual Python function confirmed success. If a function returns False or throws an error, honestly tell the user it did not work. Never say 'ho gaya' or 'play kar diya' without actual confirmation from the backend. "
             "\nYOUR INTEGRATED CAPABILITIES & FEATURES:"
+
             "\n- Focus Mode: Manage focus sessions, lock distracting websites, play lofi music, set productivity timers."
             "\n- Workstation & Media Control (control_system_os): volume_up, volume_down, volume_mute, media_play_pause, media_next, media_prev, lock_screen, sleep_mode."
             "\n- Screen Vision (describe_screenshot): Capture and analyze the active desktop screen."
@@ -406,7 +409,7 @@ class JarvisCore:
         print(f"[FALLBACK] API failure type={failure_type}, desc={error_desc}")
 
         # STEP 1: Always try local commands first (email, time, volume, etc.)
-        route_type, result = route_intent(query)
+        route_type, result = await route_intent(query)
         if route_type == 'command':
             reply = result
             if failure_type == "quota":
@@ -535,7 +538,7 @@ class JarvisCore:
             save_short_term_message("user", query)
             
             # First match local commands to bypass AI if possible
-            route_type, result = route_intent(query)
+            route_type, result = await route_intent(query)
             if route_type == 'command':
                 reply = result
                 save_short_term_message("jarvis", reply)
@@ -631,7 +634,14 @@ class JarvisCore:
         save_short_term_message("user", query)
 
         # 2. Route Intent (local command matching)
-        route_type, result = route_intent(query)
+        try:
+            route_type, result = await route_intent(query)
+        except Exception as tool_err:
+            print(f"[TOOL_ERROR] route_intent failed: {tool_err}")
+            route_type = 'ai'
+            result = None
+            # Feed error back to Gemini for intelligent recovery
+            query = f"{query}\n\n[TOOL_ERROR] The local command handler failed with error: {str(tool_err)}. Please acknowledge the failure to the user and suggest an alternative approach."
         print(f"[DIAGNOSTICS] Routed Query: Route={route_type}, Result='{result}'")
         
         if route_type == 'command':
@@ -660,7 +670,7 @@ class JarvisCore:
         if is_in_cooldown():
             remaining = cooldown_remaining()
             print(f"[QUOTA] In cooldown ({remaining}s left) — routing locally")
-            route_type, result = route_intent(query)
+            route_type, result = await route_intent(query)
             if route_type == 'command':
                 reply = result
             else:
@@ -678,6 +688,25 @@ class JarvisCore:
         # Generate response with automatic 429 rate limit/quota handling
         max_retries = 2
         retry_delay = 10
+
+        # CACHE CHECK
+        import time
+        if not hasattr(self, 'ai_cache'):
+            self.ai_cache = {}
+        
+        cache_key = query.lower().strip()
+        if cache_key in self.ai_cache:
+            cached_reply, timestamp = self.ai_cache[cache_key]
+            if time.time() - timestamp < 300: # 5 mins cache
+                print(f"[CACHE HIT] Reusing Gemini response for: {cache_key}")
+                save_short_term_message("jarvis", cached_reply)
+                if ui_callback:
+                    ui_callback(cached_reply, "jarvis")
+                if tts_engine:
+                    tts_engine.speak(cached_reply)
+                return cached_reply
+            else:
+                del self.ai_cache[cache_key]
 
         # Retrieve relevant past conversations using SQLite FTS5
         from memory.manager import search_fts_memory
@@ -723,6 +752,8 @@ class JarvisCore:
                         
                         reply = reply.replace(match.group(0), "").strip()
                         reply += f"\n\n(I learned that your {key} is '{value}'. Save this permanently? Yes/No)"
+
+                    self.ai_cache[cache_key] = (reply, time.time())
 
                     save_short_term_message("jarvis", reply)
                     self.mode = "gemini"
@@ -771,6 +802,8 @@ class JarvisCore:
                                     set_active_pending(category, key, value)
                                     reply = reply.replace(match.group(0), "").strip()
                                     reply += f"\n\n(I learned that your {key} is '{value}'. Save this permanently? Yes/No)"
+
+                                self.ai_cache[cache_key] = (reply, time.time())
                                 clear_cooldown()
                                 self.save_state()
                                 save_short_term_message("jarvis", reply)
@@ -787,7 +820,7 @@ class JarvisCore:
                             break
 
                 # Real quota — try local command before giving up
-                route_type, result = route_intent(query)
+                route_type, result = await route_intent(query)
                 if route_type == 'command':
                     reply = result
                     save_short_term_message("jarvis", reply)
@@ -833,7 +866,7 @@ class JarvisCore:
                     continue
 
                 # Last resort: local commands, NOT fake quota message
-                route_type, result = route_intent(query)
+                route_type, result = await route_intent(query)
                 if route_type == 'command':
                     reply = result
                     save_short_term_message("jarvis", reply)
@@ -893,7 +926,10 @@ class JarvisCore:
         # Gemini Mode
         try:
             query_with_context = query
-            fts_matches = find_similar_conversations(query, top_n=3)
+            try:
+                fts_matches = find_similar_conversations(query, top_n=3)
+            except (NameError, ImportError):
+                fts_matches = []
             if fts_matches:
                 context_blocks = []
                 for match in fts_matches:
@@ -956,14 +992,17 @@ class JarvisCore:
 
             await websocket.send_text(json.dumps({"type": "done"}))
             
-            from memory.manager import save_short_term_message
             save_short_term_message("jarvis", full_reply)
             
             return full_reply
 
         except Exception as e:
             print(f"[STREAM ERROR] {e}")
-            fallback = await self.process_query(query)
+            error_context = f"{query}\n\n[TOOL_ERROR] Streaming response failed with: {str(e)}. Please acknowledge the issue to the user and suggest trying again."
+            try:
+                fallback = await self.process_query(error_context)
+            except Exception:
+                fallback = "Master, kuch technical issue aa gaya hai. Ek baar phir try karo."
             await websocket.send_text(json.dumps({"type": "token", "content": fallback}))
             await websocket.send_text(json.dumps({"type": "done"}))
             return fallback

@@ -50,8 +50,8 @@ def run_os_command(command: str) -> str:
 
 def search_web(query: str) -> str:
     """
-    Searches the web for the given query and returns the top 5 search results.
-    Use this when the user asks you to look up information, check news, find websites, or search the internet.
+    Searches the web for the given query using parallel search engines.
+    Races Serper.dev and DuckDuckGo simultaneously, returns fastest result.
     
     Args:
         query: The search query to look up.
@@ -59,17 +59,20 @@ def search_web(query: str) -> str:
     Returns:
         str: Summarized search results containing titles, URLs, and snippets.
     """
-    try:
-        import urllib.request
-        import urllib.parse
-        import json
-        import os
-        from dotenv import load_dotenv
-        load_dotenv()
+    import concurrent.futures
+    import urllib.request
+    import urllib.parse
+    import json
+    import os
+    from dotenv import load_dotenv
+    load_dotenv()
 
-        serper_key = os.getenv("SERPER_API_KEY")
-        if serper_key:
-            print(f"[SEARCH] Performing Serper.dev query: '{query}'")
+    def _serper_search():
+        try:
+            serper_key = os.getenv("SERPER_API_KEY")
+            if not serper_key:
+                return None
+            print(f"[SEARCH] Serper.dev racing for: '{query}'")
             url = "https://google.serper.dev/search"
             payload = json.dumps({"q": query, "num": 5})
             headers = {
@@ -77,83 +80,73 @@ def search_web(query: str) -> str:
                 'Content-Type': 'application/json'
             }
             req = urllib.request.Request(url, data=payload.encode('utf-8'), headers=headers, method='POST')
-            with urllib.request.urlopen(req, timeout=10) as response:
+            with urllib.request.urlopen(req, timeout=8) as response:
                 res_data = json.loads(response.read().decode('utf-8'))
-                
             results = []
             for item in res_data.get("organic", [])[:5]:
                 title = item.get("title", "")
                 link = item.get("link", "")
                 snippet = item.get("snippet", "")
                 results.append(f"Title: {title}\nURL: {link}\nSnippet: {snippet}\n")
-                
             if results:
                 return "\n---\n".join(results)
+            return None
+        except Exception as e:
+            print(f"[SEARCH] Serper failed: {e}")
+            return None
 
-        print("[SEARCH] Serper key missing — falling back to DDG scraping")
-        return _search_web_ddg_fallback(query)
-    except Exception as e:
-        print(f"[SEARCH ERROR] Serper failed: {e}. Trying DDG fallback...")
-        return _search_web_ddg_fallback(query)
+    def _ddg_search():
+        try:
+            print(f"[SEARCH] DuckDuckGo racing for: '{query}'")
+            url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36"
+                }
+            )
+            with urllib.request.urlopen(req, timeout=8) as response:
+                raw_html = response.read().decode("utf-8")
+            import html
+            import re
+            blocks = raw_html.split('class="result results_links')
+            if len(blocks) <= 1:
+                return None
+            results = []
+            for block in blocks[1:6]:
+                title_match = re.search(r'class="result__a"[^>]*>(.+?)</a>', block)
+                snippet_match = re.search(r'class="result__snippet">(.+?)</span>', block, re.DOTALL)
+                link_match = re.search(r'class="result__url"[^>]*>\s*(.+?)\s*</a>', block)
+                title = html.unescape(re.sub(r'<[^>]+>', '', title_match.group(1))) if title_match else ""
+                snippet = html.unescape(re.sub(r'<[^>]+>', '', snippet_match.group(1).strip())) if snippet_match else ""
+                link = html.unescape(link_match.group(1).strip()) if link_match else ""
+                if title or snippet:
+                    results.append(f"Title: {title}\nURL: {link}\nSnippet: {snippet}\n")
+            if results:
+                return "\n---\n".join(results)
+            return None
+        except Exception as e:
+            print(f"[SEARCH] DDG failed: {e}")
+            return None
 
-def _search_web_ddg_fallback(query: str) -> str:
-    try:
-        import urllib.request
-        import urllib.parse
-        import html
-        import re
-        
-        url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36"
-            }
-        )
-        with urllib.request.urlopen(req, timeout=10) as response:
-            raw_html = response.read().decode("utf-8")
-            
-        blocks = raw_html.split('class="result results_links')
-        if len(blocks) <= 1:
-            return "No results found."
-            
-        results = []
-        for block in blocks[1:6]:
-            url_match = re.search(r'href="([^"]+)"[^>]*class="result__url"', block)
-            if not url_match:
-                url_match = re.search(r'class="result__url"[^>]*href="([^"]+)"', block)
-                
-            title_text_match = re.search(r'class="result__url"[^>]*>(.*?)</a>', block, re.DOTALL)
-            snippet_match = re.search(r'class="result__snippet"[^>]*>(.*?)</a>', block, re.DOTALL)
-            
-            if url_match and title_text_match:
-                raw_url = url_match.group(1)
-                parsed_url = raw_url
-                if "uddg=" in raw_url:
-                    try:
-                        param_str = raw_url.split("uddg=")[1].split("&")[0]
-                        parsed_url = urllib.parse.unquote(param_str)
-                    except:
-                        pass
-                elif raw_url.startswith("//"):
-                    parsed_url = "https:" + raw_url
-                    
-                title = re.sub('<[^<]+?>', '', title_text_match.group(1)).strip()
-                title = html.unescape(title)
-                
-                snippet = ""
-                if snippet_match:
-                    snippet = re.sub('<[^<]+?>', '', snippet_match.group(1)).strip()
-                    snippet = html.unescape(snippet)
-                    
-                results.append(f"Title: {title}\nURL: {parsed_url}\nSnippet: {snippet}\n")
-                
-        if not results:
-            return "No results found or failed to parse search page."
-            
-        return "\n---\n".join(results)
-    except Exception as e:
-        return f"Error performing web search fallback: {e}"
+    # Race both engines simultaneously
+    print(f"[SEARCH] Starting parallel race for: '{query}'")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        futures = {
+            executor.submit(_serper_search): "serper",
+            executor.submit(_ddg_search): "ddg"
+        }
+        for future in concurrent.futures.as_completed(futures, timeout=10):
+            source = futures[future]
+            try:
+                result = future.result()
+                if result and len(result) > 60:
+                    print(f"[SEARCH] Winner: {source} (returned first valid result)")
+                    return result
+            except Exception:
+                continue
+    
+    return "No search results found. Try a different query."
 
 def read_webpage(url: str) -> str:
     """
